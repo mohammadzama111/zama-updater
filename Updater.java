@@ -188,6 +188,111 @@ public class Updater {
         return true;
     }
 
+    // ------------------------------------------------------- headless (engine) API
+
+    /**
+     * Callback for hosts that have no Android view hierarchy of their own, such as a Godot
+     * plugin. Every method is called on a background thread.
+     */
+    public interface Listener {
+        void onAvailable(int versionCode, String versionName, long sizeBytes, String apkUrl, String sha256);
+        void onUpToDate(int currentVersionCode);
+        void onReady(String path);
+        void onFailed(String reason);
+    }
+
+    /** The versionCode Android has on record for this app. */
+    public static int installedVersionCode(Context ctx) {
+        try {
+            return ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Same check as the bar, without any UI. Same two rules: the site's package must equal ours,
+     * and only a greater versionCode counts as an update.
+     */
+    public static void checkHeadless(final Context ctx, final String versionUrl,
+                                     final int currentVersionCode, final Listener l) {
+        if (ctx == null || versionUrl == null || l == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                JSONObject o = null;
+                String problem = null;
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(versionUrl).openConnection();
+                    c.setConnectTimeout(5000);
+                    c.setReadTimeout(8000);
+                    c.setRequestProperty("accept", "application/json");
+                    if (c.getResponseCode() == 200) {
+                        InputStream in = c.getInputStream();
+                        byte[] buf = new byte[8192];
+                        StringBuilder sb = new StringBuilder();
+                        int n;
+                        while ((n = in.read(buf)) > 0) sb.append(new String(buf, 0, n, "UTF-8"));
+                        in.close();
+                        o = new JSONObject(sb.toString());
+                    } else {
+                        problem = "site ne jawab nahi diya";
+                    }
+                } catch (Exception e) {
+                    problem = "internet nahi mila";
+                }
+                if (o == null) { l.onFailed(problem == null ? "version.json padha nahi gaya" : problem); return; }
+
+                final String sitePackage = o.optString("package", "");
+                if (sitePackage.length() == 0 || !sitePackage.equals(ctx.getPackageName())) {
+                    l.onFailed("site ka build dusre app ka hai");
+                    return;
+                }
+                final int remote = o.optInt("versionCode", 0);
+                if (remote <= currentVersionCode) { l.onUpToDate(currentVersionCode); return; }
+                l.onAvailable(remote, o.optString("versionName", ""), o.optLong("sizeBytes", 0),
+                        o.optString("apkUrl", ""), o.optString("sha256", ""));
+            }
+        }).start();
+    }
+
+    /**
+     * Downloads an update and verifies its sha256, then reports the file path instead of opening
+     * the installer. The host decides what to do with the file; Android still needs one user tap
+     * before anything installs.
+     */
+    public static void downloadHeadless(final Context ctx, final String apkUrl, final String sha,
+                                        final Listener l) {
+        if (ctx == null || apkUrl == null || l == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                File out = new File(ctx.getCacheDir(), "update.apk");
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(apkUrl).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(60000);
+                    if (c.getResponseCode() != 200) { l.onFailed("download nahi hua"); return; }
+                    InputStream in = c.getInputStream();
+                    OutputStream os = new FileOutputStream(out);
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                    os.flush(); os.close(); in.close();
+                    if (sha != null && sha.length() > 0) {
+                        String got = sha256(out);
+                        if (!got.equalsIgnoreCase(sha)) {
+                            out.delete();
+                            l.onFailed("file ka hash match nahi hua");
+                            return;
+                        }
+                    }
+                    l.onReady(out.getAbsolutePath());
+                } catch (Exception e) {
+                    l.onFailed("download nahi hua");
+                }
+            }
+        }).start();
+    }
+
     static String mb(long bytes) {
         if (bytes <= 0) return "";
         double mb = bytes / (1024.0 * 1024.0);
